@@ -1,0 +1,17 @@
+name: Chart improvement
+description: Propose a change to the chart or documentation.
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What are you trying to do?
+      description: Explain which application or deployment needs this change and where the current configuration falls short.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: How would you verify the change?
+      description: Describe the expected result and any effect on existing clients. Use fictional names and omit credentials.
+    validations:
+      required: true

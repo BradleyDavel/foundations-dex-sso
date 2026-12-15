@@ -1,0 +1,12 @@
+helmDefaults:
+  wait: true
+
+repositories:
+  - name: dex
+    url: https://charts.dexidp.io
+
+releases:
+  - name: dex
+    namespace: dex
+    createNamespace: true
+    chart: ./deploy

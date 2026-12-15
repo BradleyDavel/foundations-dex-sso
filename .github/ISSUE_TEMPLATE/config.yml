@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Configuration help
+    url: https://github.com/BradleyDavel/foundations-dex-sso/discussions
+    about: Ask about client registration, redirects and group mapping.
+  - name: Report a vulnerability privately
+    url: https://github.com/BradleyDavel/foundations-dex-sso/security/advisories/new
+    about: Send a confidential report to the maintainers.

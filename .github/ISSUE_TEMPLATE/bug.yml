@@ -1,0 +1,29 @@
+name: Chart problem
+description: Report a rendering, sync or sign-in problem.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use [private reporting](https://github.com/BradleyDavel/foundations-dex-sso/security/advisories/new) for security issues.
+        Remove credentials, codes, cookies, tokens, private names and account identifiers.
+  - type: input
+    id: versions
+    attributes:
+      label: Chart revision and relevant tool versions
+      description: Include Helm, Argo CD, Dex or External Secrets Operator versions as applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest set of sanitized values needed to reproduce the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+      description: Identify the first failing step and include any sanitized error message.
+    validations:
+      required: true

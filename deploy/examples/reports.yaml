@@ -1,0 +1,19 @@
+dex:
+  config:
+    staticClients:
+      - id: argocd
+        name: Argo CD
+        redirectURIs:
+          - https://argocd.internal.foundations.cloud/auth/callback
+          - http://localhost:8085/auth/callback
+        secretEnv: ARGOCD_SSO_CLIENT_SECRET
+      - id: grafana-sso
+        name: Grafana
+        redirectURIs:
+          - https://grafana.internal.foundations.cloud/login/generic_oauth
+        secretEnv: GRAFANA_SSO_CLIENT_SECRET
+      - id: reports
+        name: Reports
+        redirectURIs:
+          - https://reports.example.com/auth/callback
+        secretEnv: REPORTS_SSO_CLIENT_SECRET

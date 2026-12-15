@@ -1,0 +1,9 @@
+apiVersion: v2
+name: dex-sso
+description: Dex OIDC with credentials from AWS Secrets Manager
+type: application
+version: 0.1.0
+dependencies:
+  - name: dex
+    version: "0.24.1"
+    repository: https://charts.dexidp.io
