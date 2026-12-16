@@ -1,11 +1,11 @@
-## Change
+## Summary
 
-What problem does this solve? Describe any changes to existing OIDC clients, callbacks or secret mappings.
+<!-- In four lines or fewer, explain what this PR fixes, improves or adds and why it matters. -->
+
+## Changes
+
+- <!-- Describe one meaningful change per bullet. -->
 
 ## Verification
 
-List the checks you ran and their results. Distinguish local renders from live sign-in tests. Omit credentials, tokens and private identifiers.
-
-## Upgrade
-
-Describe any values or AWS secret properties that operators must update before sync.
+- <!-- Describe how you checked the intended outcome and what you observed. -->
