@@ -1,6 +1,10 @@
 dex:
   replicaCount: 1
 
+  # Chart 0.24.1 defaults to Dex v2.44.0; use the upstream GitHub connector and certificate trust fixes.
+  image:
+    tag: v2.46.1
+
   config:
     storage:
       type: kubernetes
