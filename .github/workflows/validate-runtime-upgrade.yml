@@ -1,0 +1,270 @@
+name: Isolated Dex runtime upgrade validation
+on:
+  push:
+    branches: [validation/dex-runtime-20261222]
+permissions: {}
+jobs:
+  upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Verify chart, Kubernetes storage and GitHub OIDC integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          go install sigs.k8s.io/kind@v0.29.0
+          python3 -m pip install --disable-pip-version-check --target "$RUNNER_TEMP/py" PyYAML==6.0.3 requests==2.32.5 'PyJWT[crypto]==2.10.1'
+          export PYTHONPATH="$RUNNER_TEMP/py"
+          cd "$RUNNER_TEMP"
+          git init base
+          git -C base fetch --depth=1 https://github.com/BradleyDavel/foundations-dex-sso.git d23404855ec353e9dd98b463ad0cdc01709d89da
+          git -C base checkout --detach FETCH_HEAD
+          git init candidate
+          git -C candidate fetch --depth=1 https://github.com/BradleyDavel/foundations-dex-sso.git 5e6718a441d76cf0a8f280f29b3b5c87081ce322
+          git -C candidate checkout --detach FETCH_HEAD
+          helm repo add dex https://charts.dexidp.io
+          helm dependency build base/deploy
+          helm dependency build candidate/deploy
+          helm template dex base/deploy -n dex > base.yaml
+          helm template dex candidate/deploy -n dex > candidate.yaml
+          python3 - <<'PY'
+          import yaml
+          def resources(p):
+              return {(d['kind'],d['metadata'].get('namespace'),d['metadata']['name']):d for d in yaml.safe_load_all(open(p)) if d}
+          a,b=resources('base.yaml'),resources('candidate.yaml')
+          assert a.keys()==b.keys(), 'resource identity changed'
+          dep=next(k for k in a if k[0]=='Deployment')
+          assert a[dep]['spec']['template']['spec']['containers'][0]['image'].endswith(':v2.44.0')
+          assert b[dep]['spec']['template']['spec']['containers'][0]['image'].endswith(':v2.46.1')
+          ext=next(k for k in a if k[0]=='ExternalSecret')
+          assert a[ext]==b[ext]
+          assert {m['secretKey'] for m in b[ext]['spec']['data']}=={'DEX_GITHUB_CLIENT_ID','DEX_GITHUB_CLIENT_SECRET','ARGOCD_SSO_CLIENT_SECRET','GRAFANA_SSO_CLIENT_SECRET'}
+          assert a[ext]['spec']['target']['name']=='dex-credentials'
+          print('Resource identities and ExternalSecret mapping unchanged; candidate renders v2.46.1.')
+          PY
+          kind create cluster --name dex-ci --wait 180s
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              kubectl --context kind-dex-ci -n dex get pods,svc,deploy -o wide || true
+              kubectl --context kind-dex-ci -n dex logs deployment/dex --tail=70 || true
+              kubectl --context kind-dex-ci -n dex logs deployment/github-fixture --tail=60 || true
+            fi
+            kind delete cluster --name dex-ci || true
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          kubectl config use-context kind-dex-ci
+          kubectl create namespace dex
+          kubectl -n dex create secret generic dex-credentials \
+            --from-literal=DEX_GITHUB_CLIENT_ID=fixture-id \
+            --from-literal=DEX_GITHUB_CLIENT_SECRET=fixture-upstream \
+            --from-literal=ARGOCD_SSO_CLIENT_SECRET=fixture-argocd \
+            --from-literal=GRAFANA_SSO_CLIENT_SECRET=fixture-grafana
+          openssl req -new -newkey rsa:2048 -x509 -sha256 -nodes -days 1 \
+            -keyout key.pem -out cert.pem -subj /CN=github-fixture.dex.svc.cluster.local \
+            -addext subjectAltName=DNS:github-fixture.dex.svc.cluster.local
+          kubectl -n dex create secret generic github-fixture-tls --from-file=cert.pem --from-file=key.pem
+          kubectl -n dex create configmap github-fixture-ca --from-file=cert.pem
+          cat > gh.py <<'PY'
+          import http.server, ssl, json, urllib.parse as u
+          mode='baseline'
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def log_message(self, fmt, *a): print(self.command, u.urlsplit(self.path).path, flush=True)
+              def send(self, status, data=None, location=None):
+                  self.send_response(status)
+                  if location: self.send_header('Location',location)
+                  if data is not None: self.send_header('Content-Type','application/json')
+                  self.end_headers()
+                  if data is not None: self.wfile.write(json.dumps(data).encode())
+              def do_GET(self):
+                  global mode
+                  p=u.urlsplit(self.path); q=u.parse_qs(p.query)
+                  if p.path=='/fixture/mode':
+                      mode=q['name'][0]; assert mode in {'baseline','candidate','outsider'}
+                      return self.send(200,{'mode':mode})
+                  if p.path=='/login/oauth/authorize':
+                      callback=q['redirect_uri'][0]
+                      assert callback=='http://127.0.0.1:5556/callback'
+                      return self.send(302,location=callback+'?'+u.urlencode({'state':q['state'][0],'code':mode}))
+                  token=self.headers.get('Authorization','').removeprefix('Bearer ')
+                  if token not in {'old-fixture','new-fixture','rotated-fixture','outsider-fixture'}:
+                      return self.send(401,{'error':'unknown fixture token'})
+                  if p.path=='/api/v3/user':
+                      user='outsider' if token=='outsider-fixture' else 'member'
+                      return self.send(200,{'login':user,'id':123 if user=='member' else 456,'name':user,'email':user+'@example.invalid'})
+                  if p.path.startswith('/api/v3/orgs/Foundations/members/'):
+                      return self.send(404 if token=='outsider-fixture' else 204)
+                  if p.path=='/api/v3/user/teams':
+                      return self.send(200,[{'organization':{'login':'Foundations'},'name':'Platform Team','slug':'platform'}])
+                  self.send(404)
+              def do_POST(self):
+                  assert u.urlsplit(self.path).path=='/login/oauth/access_token'
+                  data=u.parse_qs(self.rfile.read(int(self.headers['Content-Length'])).decode())
+                  if data.get('grant_type')==['refresh_token']:
+                      assert data.get('refresh_token')==['upstream-refresh']
+                      return self.send(200,{'access_token':'rotated-fixture','token_type':'bearer','refresh_token':'next-refresh','expires_in':3600})
+                  code=data.get('code',[None])[0]
+                  assert code in {'baseline','candidate','outsider'}
+                  out={'access_token':{'baseline':'old-fixture','candidate':'new-fixture','outsider':'outsider-fixture'}[code],'token_type':'bearer'}
+                  if code=='candidate': out.update(refresh_token='upstream-refresh',expires_in=40)
+                  self.send(200,out)
+          s=http.server.ThreadingHTTPServer(('0.0.0.0',8443),Handler)
+          ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.load_cert_chain('/tls/cert.pem','/tls/key.pem')
+          s.socket=ctx.wrap_socket(s.socket,server_side=True);s.serve_forever()
+          PY
+          kubectl -n dex create configmap github-fixture-code --from-file=gh.py
+          kubectl -n dex apply -f - <<'EOF'
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: github-fixture
+          spec:
+            selector:
+              matchLabels: {app: github-fixture}
+            template:
+              metadata:
+                labels: {app: github-fixture}
+              spec:
+                containers:
+                  - name: mock
+                    image: python:3.12-alpine
+                    command: [python, /code/gh.py]
+                    ports: [{containerPort: 8443}]
+                    readinessProbe:
+                      tcpSocket: {port: 8443}
+                    volumeMounts:
+                      - {name: code, mountPath: /code, readOnly: true}
+                      - {name: tls, mountPath: /tls, readOnly: true}
+                volumes:
+                  - name: code
+                    configMap: {name: github-fixture-code}
+                  - name: tls
+                    secret: {secretName: github-fixture-tls}
+          EOF
+          kubectl -n dex expose deployment github-fixture --port=8443
+          kubectl -n dex rollout status deployment/github-fixture --timeout=180s
+          echo '127.0.0.1 github-fixture.dex.svc.cluster.local' | sudo tee -a /etc/hosts >/dev/null
+          kubectl -n dex port-forward svc/github-fixture 8443:8443 > github-forward.log 2>&1 &
+          cat > fixture.yaml <<'EOF'
+          dex:
+            config:
+              issuer: http://127.0.0.1:5556
+              connectors:
+                - type: github
+                  id: github
+                  name: GitHub
+                  config:
+                    clientID: $DEX_GITHUB_CLIENT_ID
+                    clientSecret: $DEX_GITHUB_CLIENT_SECRET
+                    redirectURI: http://127.0.0.1:5556/callback
+                    orgs: [{name: Foundations}]
+                    teamNameField: slug
+                    useLoginAsID: false
+                    hostName: github-fixture.dex.svc.cluster.local:8443
+                    rootCA: /fixture/cert.pem
+            ingress: {enabled: false}
+            volumes:
+              - {name: tmp, emptyDir: {}}
+              - name: fixture-ca
+                configMap: {name: github-fixture-ca}
+            volumeMounts:
+              - {name: tmp, mountPath: /tmp}
+              - {name: fixture-ca, mountPath: /fixture, readOnly: true}
+          EOF
+          cat > filter.py <<'PY'
+          #!/usr/bin/env python3
+          import sys,yaml
+          yaml.safe_dump_all([d for d in yaml.safe_load_all(sys.stdin) if d and not d.get('apiVersion','').startswith('external-secrets.io/')],sys.stdout,sort_keys=False)
+          PY
+          chmod +x filter.py
+          install_release() {
+            helm upgrade --install dex "$1"/deploy -n dex -f fixture.yaml --post-renderer "$PWD/filter.py" --wait --timeout 5m
+            kubectl -n dex rollout status deployment/dex --timeout=180s
+          }
+          forward() {
+            if [ -n "${DEX_FORWARD:-}" ]; then kill "$DEX_FORWARD" 2>/dev/null || true; wait "$DEX_FORWARD" 2>/dev/null || true; fi
+            kubectl -n dex port-forward svc/dex 5556:5556 > dex-forward.log 2>&1 &
+            DEX_FORWARD=$!
+            for i in $(seq 1 40); do
+              if curl -fsS http://127.0.0.1:5556/.well-known/openid-configuration >/dev/null; then return; fi
+              sleep 2
+            done
+            cat dex-forward.log
+            return 1
+          }
+          cat > validate.py <<'PY'
+          import sys, json, time, requests, urllib.parse as u, jwt
+          base='http://127.0.0.1:5556'
+          provider='https://github-fixture.dex.svc.cluster.local:8443'
+          clients={'argocd':('fixture-argocd','http://localhost:8085/auth/callback'),'grafana-sso':('fixture-grafana','https://grafana.internal.foundations.cloud/login/generic_oauth')}
+          def session():
+              s=requests.Session();s.trust_env=False
+              return s
+          s=session()
+          def mode(m):
+              s.get(provider+'/fixture/mode',params={'name':m},verify='cert.pem',timeout=10).raise_for_status()
+          def verify(t,c):
+              k=jwt.PyJWKClient(base+'/keys').get_signing_key_from_jwt(t['id_token']).key
+              claims=jwt.decode(t['id_token'],k,algorithms=['RS256'],audience=c,issuer=base)
+              assert claims['email']=='member@example.invalid' and 'Foundations:platform' in claims['groups']
+              return claims['sub']
+          def login(c,allow=True):
+              secret, callback=clients[c]
+              browser=session()
+              url=base+'/auth?'+u.urlencode({'client_id':c,'redirect_uri':callback,'response_type':'code','scope':'openid profile email groups offline_access','state':'fixture-state','connector_id':'github'})
+              for _ in range(12):
+                  if url.startswith(callback):
+                      q=u.parse_qs(u.urlsplit(url).query)
+                      assert q.get('state')==['fixture-state']
+                      if not allow:
+                          assert 'code' not in q
+                          return None
+                      result=browser.post(base+'/token',data={'grant_type':'authorization_code','code':q['code'][0],'redirect_uri':callback},auth=(c,secret),timeout=15)
+                      result.raise_for_status()
+                      t=result.json();assert t.get('refresh_token')
+                      verify(t,c)
+                      return t
+                  if url.startswith(provider): cert='cert.pem'
+                  else:
+                      assert url.startswith(base), url
+                      cert=True
+                  r=browser.get(url,allow_redirects=False,verify=cert,timeout=15)
+                  if r.is_redirect: url=u.urljoin(url,r.headers['Location'])
+                  elif not allow and r.status_code>=400:
+                      return None
+                  else: raise RuntimeError(f'Unexpected page {r.status_code} {u.urlsplit(url).path}')
+              raise RuntimeError('redirect loop')
+          def refresh(c,token):
+              res=s.post(base+'/token',auth=(c,clients[c][0]),data={'grant_type':'refresh_token','refresh_token':token},timeout=15)
+              res.raise_for_status()
+              t=res.json();assert t.get('refresh_token')
+              verify(t,c)
+              return t
+          if sys.argv[1]=='baseline':
+              mode('baseline')
+              t=login('argocd')
+              with open('baseline-token.json','w') as out: json.dump({'refresh_token':t['refresh_token'],'subject':verify(t,'argocd')},out)
+              print('Baseline GitHub OIDC code flow and team claim passed.')
+          else:
+              old=json.load(open('baseline-token.json'))
+              assert verify(refresh('argocd',old['refresh_token']),'argocd')==old['subject']
+              mode('candidate')
+              t=login('argocd');assert verify(t,'argocd')==old['subject']
+              login('grafana-sso')
+              time.sleep(45)
+              assert verify(refresh('argocd',t['refresh_token']),'argocd')==old['subject']
+              mode('outsider')
+              assert login('argocd',allow=False) is None
+              print('Old session refresh, new Argo and Grafana logins, expiring upstream token refresh and nonmember denial passed.')
+          PY
+          install_release base
+          forward
+          python3 validate.py baseline
+          install_release candidate
+          kubectl -n dex get deployment dex -o json | jq -e '.spec.template.spec.containers[0].image|endswith(":v2.46.1")'
+          forward
+          python3 validate.py candidate
+          kubectl -n dex logs deployment/github-fixture | grep -q 'POST /login/oauth/access_token'
+          echo "Upgrade fixture passed with Kubernetes-backed Dex state, synthetic GitHub provider, and current runtime."
