@@ -21,7 +21,7 @@ jobs:
           git -C base fetch --depth=1 https://github.com/BradleyDavel/foundations-dex-sso.git d23404855ec353e9dd98b463ad0cdc01709d89da
           git -C base checkout --detach FETCH_HEAD
           git init candidate
-          git -C candidate fetch --depth=1 https://github.com/BradleyDavel/foundations-dex-sso.git 5e6718a441d76cf0a8f280f29b3b5c87081ce322
+          git -C candidate fetch --depth=1 https://github.com/BradleyDavel/foundations-dex-sso.git 4d6225f2745c4f956432b988f567982e62e92fd7
           git -C candidate checkout --detach FETCH_HEAD
           helm repo add dex https://charts.dexidp.io
           helm dependency build base/deploy
@@ -37,6 +37,8 @@ jobs:
           dep=next(k for k in a if k[0]=='Deployment')
           assert a[dep]['spec']['template']['spec']['containers'][0]['image'].endswith(':v2.44.0')
           assert b[dep]['spec']['template']['spec']['containers'][0]['image'].endswith(':v2.46.1')
+          sc=b[dep]['spec']['template']['spec']['containers'][0]['securityContext']
+          assert sc['runAsUser']==1001 and sc['runAsGroup']==1001 and sc['runAsNonRoot'] and sc['allowPrivilegeEscalation'] is False
           ext=next(k for k in a if k[0]=='ExternalSecret')
           assert a[ext]==b[ext]
           assert {m['secretKey'] for m in b[ext]['spec']['data']}=={'DEX_GITHUB_CLIENT_ID','DEX_GITHUB_CLIENT_SECRET','ARGOCD_SSO_CLIENT_SECRET','GRAFANA_SSO_CLIENT_SECRET'}
@@ -48,6 +50,7 @@ jobs:
             rc=$?
             if [ "$rc" -ne 0 ]; then
               kubectl --context kind-dex-ci -n dex get pods,svc,deploy -o wide || true
+              kubectl --context kind-dex-ci -n dex describe pods || true
               kubectl --context kind-dex-ci -n dex logs deployment/dex --tail=70 || true
               kubectl --context kind-dex-ci -n dex logs deployment/github-fixture --tail=60 || true
             fi
@@ -70,6 +73,7 @@ jobs:
           cat > gh.py <<'PY'
           import http.server, ssl, json, urllib.parse as u
           mode='baseline'
+          refresh_count=0
           class Handler(http.server.BaseHTTPRequestHandler):
               def log_message(self, fmt, *a): print(self.command, u.urlsplit(self.path).path, flush=True)
               def send(self, status, data=None, location=None):
@@ -81,6 +85,7 @@ jobs:
               def do_GET(self):
                   global mode
                   p=u.urlsplit(self.path); q=u.parse_qs(p.query)
+                  if p.path=='/fixture/stats': return self.send(200,{'refreshes':refresh_count})
                   if p.path=='/fixture/mode':
                       mode=q['name'][0]; assert mode in {'baseline','candidate','outsider'}
                       return self.send(200,{'mode':mode})
@@ -100,10 +105,12 @@ jobs:
                       return self.send(200,[{'organization':{'login':'Foundations'},'name':'Platform Team','slug':'platform'}])
                   self.send(404)
               def do_POST(self):
+                  global refresh_count
                   assert u.urlsplit(self.path).path=='/login/oauth/access_token'
                   data=u.parse_qs(self.rfile.read(int(self.headers['Content-Length'])).decode())
                   if data.get('grant_type')==['refresh_token']:
                       assert data.get('refresh_token')==['upstream-refresh']
+                      refresh_count+=1
                       return self.send(200,{'access_token':'rotated-fixture','token_type':'bearer','refresh_token':'next-refresh','expires_in':3600})
                   code=data.get('code',[None])[0]
                   assert code in {'baseline','candidate','outsider'}
@@ -255,6 +262,7 @@ jobs:
               login('grafana-sso')
               time.sleep(45)
               assert verify(refresh('argocd',t['refresh_token']),'argocd')==old['subject']
+              stats=s.get(provider+'/fixture/stats',verify='cert.pem',timeout=10).json();assert stats['refreshes']>=1
               mode('outsider')
               assert login('argocd',allow=False) is None
               print('Old session refresh, new Argo and Grafana logins, expiring upstream token refresh and nonmember denial passed.')
