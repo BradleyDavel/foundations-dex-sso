@@ -1,6 +1,10 @@
 dex:
   replicaCount: 1
 
+  # Chart 0.24.1 defaults to Dex v2.44.0; use the upstream GitHub connector and certificate trust fixes.
+  image:
+    tag: v2.46.1
+
   config:
     storage:
       type: kubernetes
@@ -73,6 +77,9 @@ dex:
       type: RuntimeDefault
 
   securityContext:
+    # Dex v2.46 uses the named dex user (UID/GID 1001); pin numeric identity for Kubernetes runAsNonRoot checks.
+    runAsUser: 1001
+    runAsGroup: 1001
     allowPrivilegeEscalation: false
     capabilities:
       drop:
